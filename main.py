@@ -122,28 +122,25 @@ class EmbeddingService:
     
     def get_embeddings(self, texts: List[str]) -> List[List[float]]:
         """Generate embeddings for a list of texts"""
-        if self.model:
-            embeddings = self.model.encode(texts, convert_to_numpy=True)
-            return embeddings.tolist()
-        else:
-            # Fallback: simple character frequency embeddings
-            return self._simple_embeddings(texts)
+        if not self.model:
+            error_msg = "ERROR: Embedding model not initialized. Please check your HF_API_KEY and model configuration."
+            print(f"\n{error_msg}\n")
+            raise RuntimeError(error_msg)
     
-    def _simple_embeddings(self, texts: List[str]) -> List[List[float]]:
-        """Simple fallback embedding method"""
-        embeddings = []
-        for text in texts:
-            # Create a simple character frequency vector
-            vec = [0] * 256
-            for char in text[:1000]:  # Limit text length
-                if ord(char) < 256:
-                    vec[ord(char)] += 1
-            # Normalize
-            norm = np.linalg.norm(vec)
-            if norm > 0:
-                vec = [v/norm for v in vec]
-            embeddings.append(vec)
-        return embeddings
+        if not texts:
+            error_msg = "ERROR: No texts provided for embedding"
+            print(f"\n{error_msg}\n")
+            raise ValueError(error_msg)
+    
+        try:
+            print(f"Generating embeddings for {len(texts)} text(s)...")
+            embeddings = self.model.encode(texts, convert_to_numpy=True)
+            print(f"Embeddings generated successfully")
+            return embeddings.tolist()
+        except Exception as e:
+            error_msg = f"ERROR: Failed to generate embeddings: {str(e)}"
+            print(f"\n{error_msg}\n")
+            raise RuntimeError(error_msg)
 
 class ChromaManager:
     def __init__(self, embedding_service: EmbeddingService):
@@ -167,7 +164,7 @@ class ChromaManager:
             except:
                 self.collection = self.client.create_collection(
                     name=CHROMA_COLLECTION_NAME,
-                    embedding_function=self.embedding_service.get_embeddings
+                    # Note: No embedding_function parameter - embeddings would be computed manually using our embedding model
                 )
                 print(f"Created new collection: {CHROMA_COLLECTION_NAME}")
                 
@@ -177,7 +174,7 @@ class ChromaManager:
             self.client = chromadb.EphemeralClient()
             self.collection = self.client.create_collection(
                 name=CHROMA_COLLECTION_NAME,
-                embedding_function=self.embedding_service.get_embeddings
+                # Note: No embedding_function parameter - embeddings would be computed manually using our embedding model
             )
     
     def add_documents(self, documents: List[Dict[str, Any]], context: str) -> bool:
@@ -203,9 +200,14 @@ class ChromaManager:
                 **doc.get("metadata", {})
             })
         
+        # MANUALLY compute embeddings for all texts
+        print(f"Computing embeddings for {len(texts)} documents...")
+        embeddings = self.embedding_service.get_embeddings(texts)
+        
         try:
             self.collection.add(
                 ids=ids,
+                embeddings=embeddings, # Pass pre-computed embeddings
                 documents=texts,
                 metadatas=metadatas
             )
@@ -216,13 +218,17 @@ class ChromaManager:
             return False
     
     def search(self, query: str, context: Optional[str] = None, n_results: int = 5) -> List[Dict[str, Any]]:
-        """Search for similar documents, optionally filtered by context"""
+        """Search for similar documents, optionally filtered by context - MANUALLY computing query embedding."""
         try:
+            # MANUALLY compute embedding for the query
+            query_embedding = self.embedding_service.get_embeddings([query])[0]
+            
             # Build filter if context is provided
             where_filter = {"context": context} if context else None
             
+            # Query with pre-computed embedding
             results = self.collection.query(
-                query_texts=[query],
+                query_embeddings=[query_embedding], # Use pre-computed embedding
                 n_results=min(n_results, MAX_CHUNKS),
                 where=where_filter
             )
@@ -269,7 +275,6 @@ class ChromaManager:
             self.client.delete_collection(CHROMA_COLLECTION_NAME)
             self.collection = self.client.create_collection(
                 name=CHROMA_COLLECTION_NAME,
-                embedding_function=self.embedding_service.get_embeddings
             )
             print("Collection cleared")
             return True
@@ -390,18 +395,14 @@ class RAGProcessor:
             return "Error: LLM not initialized. Please check your GEMINI_API_KEY in the .env file."
         
         if not context_chunks:
-            # If no context found, still try to answer
-            prompt = f"""Please answer the following question based on your general knowledge:
-
-Question: {query}
-
-Answer: """
-        else:
+            # If no context found, clearly indicate that no relevant information was found
+            return "No relevant information found in the provided documents to answer this question. Please ensure you have uploaded relevant documents or try rephrasing your query."
+            
             # Prepare context
-            context = "\n\n---\n\n".join([chunk["text"] for chunk in context_chunks[:3]])  # Use top 3 chunks
+        context = "\n\n---\n\n".join([chunk["text"] for chunk in context_chunks[:3]])  # Use top 3 chunks
             
             # Create prompt
-            prompt = f"""Based on the following context, answer the question. If the context doesn't contain relevant information, say so.
+        prompt = f"""Based on the following context, answer the question. If the context doesn't contain relevant information, say so.
 
 Context:
 {context}
@@ -433,6 +434,7 @@ rag_processor = RAGProcessor()
 
 print("=" * 70)
 print("RAG System Initialized Successfully!")
+print("Note: Using MANUAL embedding computation (not ChromaDB's built-in function)")
 print("=" * 70)
 
 # -------------------- Helper Functions --------------------
@@ -502,6 +504,7 @@ async def startup_event():
     print(f"Embedding Model: {EMBED_MODEL_NAME}")
     print(f"LLM Model: {LLM_MODEL_NAME}")
     print(f"ChromaDB Collection: {CHROMA_COLLECTION_NAME}")
+    print("Embedding Mode: MANUAL (not using ChromaDB's embedding function)")
     print("=" * 50)
     print("Available endpoints:")
     print("  POST /upload     - Upload a document")
@@ -719,6 +722,7 @@ async def health():
         "chroma_db": "connected" if chroma_manager.client else "disconnected",
         "llm": "connected" if rag_processor.llm else "disconnected",
         "embedding_service": "ready" if embedding_service.model else "fallback",
+        "embedding_mode": "manual", 
         "collection_stats": stats,
         "environment": {
             "llm_model": LLM_MODEL_NAME,
@@ -734,6 +738,7 @@ async def root():
         "message": "RAG System API",
         "version": "1.0.0",
         "description": "Retrieval-Augmented Generation System with FastAPI",
+        "note": "Using MANUAL embedding computation (not ChromaDB's built-in embedding function)",
         "endpoints": {
             "POST /upload": "Upload files with optional context",
             "POST /prompt": "Query with context (form data: query, context)",
